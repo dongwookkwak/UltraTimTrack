@@ -90,6 +90,21 @@ handles.muscleSoleus = uicontrol(handles.muscleGroup, 'Style', 'radiobutton', ..
 set(handles.muscleGroup, 'SelectedObject', handles.muscleSoleus, ...
     'SelectionChangedFcn', @select_flipped_muscle);
 
+% Divide the existing graph area into three equally sized plots.
+set([handles.length_plot handles.mat_plot], 'Units', 'normalized');
+lengthPos = get(handles.length_plot, 'Position');
+anglePos = get(handles.mat_plot, 'Position');
+plotLeft = lengthPos(1);
+plotRight = anglePos(1) + anglePos(3);
+plotGap = 0.035;
+plotWidth = (plotRight - plotLeft - 2 * plotGap) / 3;
+set(handles.length_plot, 'Position', [plotLeft lengthPos(2) plotWidth lengthPos(4)]);
+set(handles.mat_plot, 'Position', [plotLeft + plotWidth + plotGap anglePos(2) plotWidth anglePos(4)]);
+handles.velocity_plot = axes('Parent', get(handles.length_plot, 'Parent'), ...
+    'Units', 'normalized', 'Position', [plotLeft + 2 * (plotWidth + plotGap) lengthPos(2) plotWidth lengthPos(4)]);
+uimenu(handles.File, 'Label', 'Save results as Excel...', ...
+    'Callback', @save_excel_callback);
+
 handles.BlockSize = [21 71]; %initialize it
 % check to make sure there is a settings mat-file present, if not then make
 % one in the directory where the m-file sits.
@@ -610,6 +625,7 @@ if isfield(handles,'ImStack')
     
     cla(handles.length_plot); %clean fascicle length data
     cla(handles.mat_plot);%clean fascicle angle data
+    cla(handles.velocity_plot);
     cla(handles.axes1); %clean image data
     
     show_image(hObject,handles);
@@ -719,6 +735,7 @@ if isfield(handles,'ImStack')
     % clear axes
     cla(handles.length_plot)
     cla(handles.mat_plot)
+    cla(handles.velocity_plot)
     cla(handles.axes1) %clean image data
     
     % save .S and .D
@@ -1435,6 +1452,85 @@ if ispc && isequal(get(hObject,'BackgroundColor'), get(0,'defaultUicontrolBackgr
 end
 
 
+function velocity = fascicle_velocity(lengths, frameRate)
+% Positive velocity means lengthening. Do not interpolate across missing frames.
+velocity = nan(size(lengths));
+if ~isscalar(frameRate) || ~isfinite(frameRate) || frameRate <= 0 || size(lengths, 1) < 2
+    return
+end
+velocity(1,:) = (lengths(2,:) - lengths(1,:)) * frameRate;
+velocity(end,:) = (lengths(end,:) - lengths(end-1,:)) * frameRate;
+if size(lengths, 1) > 2
+    velocity(2:end-1,:) = (lengths(3:end,:) - lengths(1:end-2,:)) * frameRate / 2;
+    velocity(~isfinite(lengths)) = NaN;
+end
+
+function save_excel_callback(hObject, ~)
+handles = guidata(hObject);
+if ~isfield(handles, 'Region') || ~isfield(handles.Region(1), 'fas_length')
+    warndlg('Run tracking before exporting results.', 'Excel export');
+    return
+end
+[~, baseName] = fileparts(handles.fname);
+[fileName, folder] = uiputfile('*.xlsx', 'Save results as Excel', ...
+    fullfile(handles.pname, [baseName '_results.xlsx']));
+if isequal(fileName, 0), return; end
+filePath = fullfile(folder, fileName);
+try
+    region = handles.Region(1);
+    frames = (handles.start_frame : min(handles.start_frame + handles.NumFrames - 1, size(region.fas_length, 1)))';
+    if isempty(frames), error('No tracked frames are available.'); end
+    lengths = double(region.fas_length(frames, 1));
+    angles = double(region.fas_pen(frames, 1));
+    allVelocity = fascicle_velocity(double(region.fas_length(:, 1)), handles.FrameRate);
+    velocity = allVelocity(frames);
+    time = (frames - 1) / handles.FrameRate;
+    values = num2cell([frames time lengths angles velocity]);
+    values(~isfinite([frames time lengths angles velocity])) = {[]};
+    headers = {'Frame', 'Time (s)', 'Fascicle length (mm)', ...
+        'Pennation angle (deg)', 'Fascicle velocity (mm/s)'};
+    if exist(filePath, 'file'), delete(filePath); end
+    writecell([headers; values], filePath, 'Sheet', 'Results');
+    % Excel COM creates editable charts linked to the worksheet data.
+    excel = actxserver('Excel.Application');
+    cleanup = onCleanup(@() close_excel(excel));
+    excel.Visible = false;
+    workbook = excel.Workbooks.Open(filePath);
+    sheet = workbook.Worksheets.Item('Results');
+    titles = {'Fascicle length (mm)', 'Pennation angle (deg)', 'Fascicle velocity (mm/s)'};
+    columns = {'C', 'D', 'E'};
+    for k = 1:3
+        chartObject = sheet.ChartObjects.Add(400, 15 + (k-1)*250, 480, 230);
+        chart = chartObject.Chart;
+        chart.ChartType = 75; % xlXYScatterLinesNoMarkers
+        series = chart.SeriesCollection.NewSeries;
+        series.XValues = sheet.Range(sprintf('B2:B%d', numel(frames)+1));
+        series.Values = sheet.Range(sprintf('%s2:%s%d', columns{k}, columns{k}, numel(frames)+1));
+        series.Name = titles{k};
+        chart.HasTitle = true;
+        chart.ChartTitle.Text = titles{k};
+        chart.HasLegend = false;
+        chart.Axes(1).HasTitle = true;
+        chart.Axes(1).AxisTitle.Text = 'Time (s)';
+        chart.Axes(2).HasTitle = true;
+        chart.Axes(2).AxisTitle.Text = titles{k};
+    end
+    workbook.Save;
+    workbook.Close(false);
+    clear cleanup
+    msgbox(['Saved: ' filePath], 'Excel export');
+catch err
+    errordlg(sprintf('Excel export could not be completed: %s', err.message), 'Excel export');
+end
+
+function close_excel(excel)
+try
+    excel.DisplayAlerts = false;
+    excel.Quit;
+    delete(excel);
+catch
+end
+
 function show_data(hObject, handles)
 % difference with show_image is that this is called once (not per frame)
 
@@ -1458,6 +1554,7 @@ if isfield(handles, 'Region')
                 
                 FLm = handles.Region(i).fas_length_manual;
                 PENm = handles.Region(i).fas_pen_manual;
+                velocity = fascicle_velocity(FL, handles.FrameRate);
                 
                 axes(handles.length_plot);
                 hold off;
@@ -1475,6 +1572,13 @@ if isfield(handles, 'Region')
                     xlabel('');
                     ylabel('');
                 end
+
+                axes(handles.velocity_plot);
+                cla(handles.velocity_plot);
+                plot(handles.velocity_plot, time, velocity, 'b', 'linewidth', 2);
+                xlabel(handles.velocity_plot, 'Time (s)');
+                ylabel(handles.velocity_plot, 'Fascicle velocity (mm/s)');
+                box(handles.velocity_plot, 'off');
                 
                 axes(handles.mat_plot);
                 hold off
@@ -1622,15 +1726,9 @@ if isfield(handles,'ImStack')
     handles.NIm = handles.Im;
     
     % remove previous vertical lines
-    children = get(handles.length_plot, 'children');
-    if length(children) > 2
-        delete(children(1));
-    end
-    
-    children = get(handles.mat_plot, 'children');
-    if length(children) > 2
-        delete(children(1));
-    end
+    delete(findall(handles.length_plot, 'Tag', 'frame_cursor'));
+    delete(findall(handles.mat_plot, 'Tag', 'frame_cursor'));
+    delete(findall(handles.velocity_plot, 'Tag', 'frame_cursor'));
     
     if isfield(handles,'Region')
         
@@ -1640,8 +1738,9 @@ if isfield(handles,'ImStack')
         % add new vertical lines
         dt = 1/handles.FrameRate;
         time = 0:dt:((handles.NumFrames+handles.start_frame-2)*dt);
-        line(handles.length_plot, 'xdata', time(frame_no) * ones(1,2), 'ydata', [.85*min(FL) 1.15*max(FL)],'color',[0 0 0]);
-        line(handles.mat_plot, 'xdata', time(frame_no) * ones(1,2), 'ydata', [.85*min(PEN) 1.15*max(PEN)],'color', [0 0 0]);
+        line(handles.length_plot, 'xdata', time(frame_no) * ones(1,2), 'ydata', ylim(handles.length_plot), 'color', [0 0 0], 'Tag', 'frame_cursor');
+        line(handles.mat_plot, 'xdata', time(frame_no) * ones(1,2), 'ydata', ylim(handles.mat_plot), 'color', [0 0 0], 'Tag', 'frame_cursor');
+        line(handles.velocity_plot, 'xdata', time(frame_no) * ones(1,2), 'ydata', ylim(handles.velocity_plot), 'color', [0 0 0], 'Tag', 'frame_cursor');
         
     end
     
